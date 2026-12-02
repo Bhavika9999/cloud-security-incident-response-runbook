@@ -1,0 +1,502 @@
+
+AWSTemplateFormatVersion: '2010-09-09'
+
+Description: >
+  Educational cloud security monitoring lab with SNS alerting,
+  EventBridge detections, and lab-scoped S3 and EC2 remediation.
+
+Parameters:
+  NotificationEmail:
+    Type: String
+    Description: Email address for SNS alerts.
+    AllowedPattern: '^[^@\s]+@[^@\s]+\.[^@\s]+$'
+
+  LabBucketName:
+    Type: String
+    Default: ''
+    Description: Optional globally unique bucket name.
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC for the isolated lab security group.
+
+  LambdaTimeout:
+    Type: Number
+    Default: 60
+    MinValue: 10
+    MaxValue: 300
+
+Conditions:
+  UseCustomBucketName: !Not
+    - !Equals
+      - !Ref LabBucketName
+      - ''
+
+Resources:
+
+  SecurityAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${AWS::StackName}-security-alerts'
+      DisplayName: Cloud Security Incident Alerts
+
+  EmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+      TopicArn: !Ref SecurityAlertsTopic
+
+  VulnerableLabBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !If
+        - UseCustomBucketName
+        - !Ref LabBucketName
+        - !Ref AWS::NoValue
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      VersioningConfiguration:
+        Status: Enabled
+      Tags:
+        - Key: Purpose
+          Value: SecurityIncidentResponseLab
+        - Key: DataClassification
+          Value: NoSensitiveData
+
+  LabSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Lab security group with no ingress rules initially
+      VpcId: !Ref VpcId
+      Tags:
+        - Key: Name
+          Value: !Sub '${AWS::StackName}-lab-sg'
+        - Key: Purpose
+          Value: SecurityIncidentResponseLab
+
+  AlertLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: PublishSecurityAlert
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - sns:Publish
+                Resource: !Ref SecurityAlertsTopic
+
+  S3RemediationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: RemediateLabS3Bucket
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:PutBucketPublicAccessBlock
+                  - s3:DeleteBucketPolicy
+                  - s3:PutBucketAcl
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${VulnerableLabBucket}'
+
+  SecurityGroupRemediationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: RemediateLabSecurityGroup
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - ec2:DescribeSecurityGroups
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - ec2:RevokeSecurityGroupIngress
+                Resource: !Sub
+                  - 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${GroupId}'
+                  - GroupId: !Ref LabSecurityGroup
+
+  AlertLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-alert'
+      Runtime: python3.12
+      Handler: app.lambda_handler
+      Role: !GetAtt AlertLambdaRole.Arn
+      Timeout: !Ref LambdaTimeout
+      Environment:
+        Variables:
+          SNS_TOPIC_ARN: !Ref SecurityAlertsTopic
+      Code:
+        ZipFile: |
+          import json
+          import os
+          import boto3
+          import logging
+
+          log = logging.getLogger()
+          log.setLevel(logging.INFO)
+
+          sns = boto3.client("sns")
+
+          def lambda_handler(event, context):
+              detail = event.get("detail", {})
+              request = detail.get("requestParameters") or {}
+              identity = detail.get("userIdentity") or {}
+
+              data = {
+                  "event_name": detail.get("eventName", "unknown"),
+                  "event_time": detail.get("eventTime", event.get("time")),
+                  "account": detail.get("recipientAccountId", event.get("account")),
+                  "region": detail.get("awsRegion", event.get("region")),
+                  "principal": identity.get(
+                      "arn",
+                      identity.get("principalId", "unknown")
+                  ),
+                  "source_ip": detail.get("sourceIPAddress", "unknown"),
+                  "resource": (
+                      request.get("bucketName")
+                      or request.get("groupId")
+                      or request.get("securityGroupId")
+                      or "unknown"
+                  ),
+                  "event_id": detail.get("eventID", event.get("id"))
+              }
+
+              log.warning("Security event: %s", json.dumps(data, default=str))
+
+              sns.publish(
+                  TopicArn=os.environ["SNS_TOPIC_ARN"],
+                  Subject=("AWS security alert: " + data["event_name"])[:100],
+                  Message=json.dumps(data, indent=2, default=str)
+              )
+
+              return {
+                  "alert_published": True,
+                  "event_id": data["event_id"]
+              }
+
+  S3RemediationLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-remediate-s3'
+      Runtime: python3.12
+      Handler: app.lambda_handler
+      Role: !GetAtt S3RemediationRole.Arn
+      Timeout: !Ref LambdaTimeout
+      Environment:
+        Variables:
+          LAB_BUCKET_NAME: !Ref VulnerableLabBucket
+      Code:
+        ZipFile: |
+          import boto3
+          import logging
+          import os
+          from botocore.exceptions import ClientError
+
+          log = logging.getLogger()
+          log.setLevel(logging.INFO)
+
+          s3 = boto3.client("s3")
+          LAB_BUCKET_NAME = os.environ.get("LAB_BUCKET_NAME")
+
+          def lambda_handler(event, context):
+              if not LAB_BUCKET_NAME:
+                  raise RuntimeError("LAB_BUCKET_NAME is not configured")
+
+              params = event.get("detail", {}).get("requestParameters") or {}
+              bucket = params.get("bucketName")
+
+              if not bucket:
+                  raise ValueError("Missing bucket name in event")
+
+              if bucket != LAB_BUCKET_NAME:
+                  log.warning("Skipping bucket outside lab scope: %s", bucket)
+                  return {
+                      "status": "skipped",
+                      "reason": "bucket_outside_lab_scope"
+                  }
+
+              s3.put_public_access_block(
+                  Bucket=bucket,
+                  PublicAccessBlockConfiguration={
+                      "BlockPublicAcls": True,
+                      "IgnorePublicAcls": True,
+                      "BlockPublicPolicy": True,
+                      "RestrictPublicBuckets": True
+                  }
+              )
+
+              policy_removed = False
+
+              try:
+                  s3.delete_bucket_policy(Bucket=bucket)
+                  policy_removed = True
+              except ClientError as exc:
+                  code = exc.response.get("Error", {}).get("Code", "")
+                  if code != "NoSuchBucketPolicy":
+                      raise
+
+              acl_reset = False
+
+              try:
+                  s3.put_bucket_acl(Bucket=bucket, ACL="private")
+                  acl_reset = True
+              except ClientError as exc:
+                  code = exc.response.get("Error", {}).get("Code", "")
+                  if code != "AccessControlListNotSupported":
+                      raise
+
+              result = {
+                  "status": "contained",
+                  "bucket": bucket,
+                  "public_access_block_enabled": True,
+                  "bucket_policy_delete_requested": policy_removed,
+                  "bucket_acl_reset": acl_reset
+              }
+
+              log.warning("S3 containment result: %s", result)
+              return result
+
+  SecurityGroupRemediationLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-remediate-sg'
+      Runtime: python3.12
+      Handler: app.lambda_handler
+      Role: !GetAtt SecurityGroupRemediationRole.Arn
+      Timeout: !Ref LambdaTimeout
+      Environment:
+        Variables:
+          LAB_SECURITY_GROUP_ID: !Ref LabSecurityGroup
+      Code:
+        ZipFile: |
+          import boto3
+          import logging
+          import os
+          import json
+
+          log = logging.getLogger()
+          log.setLevel(logging.INFO)
+
+          ec2 = boto3.client("ec2")
+          LAB_SECURITY_GROUP_ID = os.environ.get("LAB_SECURITY_GROUP_ID")
+
+          def lambda_handler(event, context):
+              if not LAB_SECURITY_GROUP_ID:
+                  raise RuntimeError(
+                      "LAB_SECURITY_GROUP_ID is not configured"
+                  )
+
+              params = event.get("detail", {}).get("requestParameters") or {}
+              group_id = (
+                  params.get("groupId")
+                  or params.get("securityGroupId")
+              )
+
+              if not group_id:
+                  raise ValueError("Missing security group ID")
+
+              if group_id != LAB_SECURITY_GROUP_ID:
+                  log.warning(
+                      "Skipping security group outside lab scope: %s",
+                      group_id
+                  )
+                  return {
+                      "status": "skipped",
+                      "reason": "security_group_outside_lab_scope"
+                  }
+
+              response = ec2.describe_security_groups(
+                  GroupIds=[group_id]
+              )
+
+              groups = response.get("SecurityGroups", [])
+
+              if not groups:
+                  raise ValueError("Security group not found")
+
+              revoked = []
+
+              for permission in groups[0].get("IpPermissions", []):
+                  ipv4 = [
+                      item for item in permission.get("IpRanges", [])
+                      if item.get("CidrIp") == "0.0.0.0/0"
+                  ]
+
+                  ipv6 = [
+                      item for item in permission.get("Ipv6Ranges", [])
+                      if item.get("CidrIpv6") == "::/0"
+                  ]
+
+                  if not ipv4 and not ipv6:
+                      continue
+
+                  revoke_permission = {
+                      key: permission[key]
+                      for key in ("IpProtocol", "FromPort", "ToPort")
+                      if key in permission
+                  }
+
+                  if ipv4:
+                      revoke_permission["IpRanges"] = ipv4
+
+                  if ipv6:
+                      revoke_permission["Ipv6Ranges"] = ipv6
+
+                  ec2.revoke_security_group_ingress(
+                      GroupId=group_id,
+                      IpPermissions=[revoke_permission]
+                  )
+
+                  revoked.append(revoke_permission)
+
+              result = {
+                  "status": "remediated",
+                  "security_group_id": group_id,
+                  "revoked_permission_count": len(revoked),
+                  "revoked_permissions": revoked
+              }
+
+              log.warning(
+                  "Security-group remediation result: %s",
+                  json.dumps(result, default=str)
+              )
+
+              return result
+
+  S3ApiEventRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Detect S3 bucket security configuration changes
+      State: ENABLED
+      EventPattern:
+        source:
+          - aws.s3
+        detail-type:
+          - AWS API Call via CloudTrail
+        detail:
+          eventSource:
+            - s3.amazonaws.com
+          eventName:
+            - PutBucketPolicy
+            - PutBucketAcl
+            - PutPublicAccessBlock
+      Targets:
+        - Id: AlertLambdaTarget
+          Arn: !GetAtt AlertLambda.Arn
+        - Id: S3RemediationTarget
+          Arn: !GetAtt S3RemediationLambda.Arn
+
+  SecurityGroupApiEventRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Detect security-group ingress authorization calls
+      State: ENABLED
+      EventPattern:
+        source:
+          - aws.ec2
+        detail-type:
+          - AWS API Call via CloudTrail
+        detail:
+          eventSource:
+            - ec2.amazonaws.com
+          eventName:
+            - AuthorizeSecurityGroupIngress
+      Targets:
+        - Id: AlertLambdaTarget
+          Arn: !GetAtt AlertLambda.Arn
+        - Id: SecurityGroupRemediationTarget
+          Arn: !GetAtt SecurityGroupRemediationLambda.Arn
+
+  AllowEventsInvokeAlertS3:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref AlertLambda
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt S3ApiEventRule.Arn
+
+  AllowEventsInvokeAlertEC2:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref AlertLambda
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt SecurityGroupApiEventRule.Arn
+
+  AllowEventsInvokeS3Remediation:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref S3RemediationLambda
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt S3ApiEventRule.Arn
+
+  AllowEventsInvokeSecurityGroupRemediation:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref SecurityGroupRemediationLambda
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt SecurityGroupApiEventRule.Arn
+
+Outputs:
+  LabBucketName:
+    Description: Secure lab bucket name
+    Value: !Ref VulnerableLabBucket
+
+  SecurityGroupId:
+    Description: Lab security group ID
+    Value: !Ref LabSecurityGroup
+
+  SnsTopicArn:
+    Value: !Ref SecurityAlertsTopic
+
+  AlertLambdaName:
+    Value: !Ref AlertLambda
+
+  S3RemediationLambdaName:
+    Value: !Ref S3RemediationLambda
+
+  SecurityGroupRemediationLambdaName:
+    Value: !Ref SecurityGroupRemediationLambda
